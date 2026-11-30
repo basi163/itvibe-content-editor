@@ -61,8 +61,11 @@ def test_teletype_payload_contains_cover_links_and_three_hashtags() -> None:
     assert payload["uri"] == "itvibe-42"
     assert '<image src="https://example.com/cover.jpg"' in payload["text"]
     assert 'href="https://example.com/report"' in payload["text"]
-    assert '>IT Vibe News</a>' in payload["text"]
-    assert 'href="https://t.me/itvibenews"' in payload["text"]
+    assert '>IT Vibe в Телеграм</a>' in payload["text"]
+    assert 'href="https://t.me/+J2lycc8vE9YzNjQy"' in payload["text"]
+    assert '>Заказать внедрение ИИ</a>' in payload["text"]
+    assert 'href="https://itvibe.ru"' in payload["text"]
+    assert 'IT Vibe News' not in payload["text"]
     assert "#IT #разработка #новости" in payload["text"]
     assert "#лишний" not in payload["text"]
     assert payload["cut_image"] == "https://example.com/cover.jpg"

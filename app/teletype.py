@@ -19,7 +19,8 @@ TELETYPE_API_URL = "https://teletype.in/api"
 TELETYPE_MEDIA_API_URL = "https://teletype.in/media"
 TELETYPE_TARGET_ID_BASE = 9_000_000_000_000_000
 TELETYPE_BLOG_RE = re.compile(r"^[A-Za-z0-9_.-]{2,64}$")
-TELETYPE_TELEGRAM_URL = "https://t.me/itvibenews"
+TELETYPE_TELEGRAM_URL = "https://t.me/+J2lycc8vE9YzNjQy"
+TELETYPE_AI_SERVICES_URL = "https://itvibe.ru"
 TELETYPE_SHARING_IMAGE_SIZE = (1200, 630)
 
 
@@ -145,7 +146,12 @@ def render_teletype_document(
     telegram_url = html.escape(TELETYPE_TELEGRAM_URL, quote=True)
     blocks.append(
         f'<p anchor="{_anchor()}"><a href="{telegram_url}" '
-        f'unwrapped-href="{telegram_url}">IT Vibe News</a></p>'
+        f'unwrapped-href="{telegram_url}">IT Vibe в Телеграм</a></p>'
+    )
+    services_url = html.escape(TELETYPE_AI_SERVICES_URL, quote=True)
+    blocks.append(
+        f'<p anchor="{_anchor()}"><a href="{services_url}" '
+        f'unwrapped-href="{services_url}">Заказать внедрение ИИ</a></p>'
     )
     blocks.append("</document>")
     return "\n".join(blocks)
