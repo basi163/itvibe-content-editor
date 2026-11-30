@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-import logging
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -12,17 +13,52 @@ from app.models import GeneratedPost
 from app.renderer import SOURCE_MARKER_RE, normalize_body_spacing
 
 if TYPE_CHECKING:
+    from app.vk_browser import VkBrowserPublisher
     from app.vk_media import TeletypeCoverService
 
 VK_API_URL = "https://api.vk.com/method"
 VK_SCREEN_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{2,64}$")
-VK_TELEGRAM_URL = "https://t.me/itvibenews"
+VK_WALL_INVITE = "https://t.me/+N-T1IdJLA0s3MTli"
+VK_CHANNEL_INVITE = "https://t.me/+ztxPhdv1Ot9lNTli"
+VK_SERVICE_HOST = "itvibe.ru"
 
-logger = logging.getLogger(__name__)
+
+def vk_signature(*, channel: bool) -> str:
+    invite = VK_CHANNEL_INVITE if channel else VK_WALL_INVITE
+    return f"IT Vibe в Телеграм → {invite}\nЗаказать внедрении ИИ → {VK_SERVICE_HOST}"
+
+
+def previous_vk_messages(message: str, article_url: str, *, channel: bool) -> tuple[str, ...]:
+    # Reconcile jobs prepared before the signature change with the text VK actually received.
+    suffix = vk_signature(channel=channel)
+    if not message.endswith(suffix):
+        return ()
+    prefix = message.removesuffix(suffix)
+    if channel:
+        return (prefix + article_url,)
+    return (prefix + "IT Vibe News → https://t.me/itvibenews", prefix + article_url)
 
 
 class VkApiError(RuntimeError):
     pass
+
+
+class VkRetryableError(VkApiError):
+    def __init__(self, message: str, *, retry_after: timedelta = timedelta()):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def http_retry_after(error: httpx.HTTPStatusError) -> timedelta:
+    value = error.response.headers.get('Retry-After', '')
+    try:
+        return timedelta(seconds=max(0, int(value)))
+    except (ValueError, OverflowError):
+        try:
+            date = parsedate_to_datetime(value)
+            return max(timedelta(), date - datetime.now(UTC))
+        except (ValueError, TypeError, OverflowError):
+            return timedelta()
 
 
 @dataclass(frozen=True)
@@ -53,19 +89,14 @@ def parse_vk_group_name(value: str) -> str:
     return cleaned
 
 
-def render_vk_crosspost(post: GeneratedPost, article_url: str) -> str:
+def render_vk_crosspost(post: GeneratedPost, *, channel: bool = False) -> str:
     body = SOURCE_MARKER_RE.sub(lambda match: match.group(2).strip(), post.body)
     body = normalize_body_spacing(body)
     hashtags = " ".join(tag.strip() for tag in post.hashtags[:3] if tag.strip())
     blocks = [post.title.strip(), body]
     if hashtags:
         blocks.append(hashtags)
-    blocks.extend(
-        [
-            f"Читать статью в Teletype → {article_url}",
-            f"IT Vibe News → {VK_TELEGRAM_URL}",
-        ]
-    )
+    blocks.append(vk_signature(channel=channel))
     return "\n\n".join(block for block in blocks if block)
 
 
@@ -79,6 +110,7 @@ class VkPublisher:
         timeout: float = 25.0,
         client: httpx.AsyncClient | None = None,
         cover_service: TeletypeCoverService | None = None,
+        browser_publisher: VkBrowserPublisher | None = None,
     ) -> None:
         self.access_token = community_access_token.strip()
         self.community_group_id = int(community_group_id)
@@ -93,6 +125,7 @@ class VkPublisher:
             follow_redirects=True,
         )
         self.cover_service = cover_service
+        self.browser_publisher = browser_publisher
 
     async def close(self) -> None:
         if self._owns_client:
@@ -159,45 +192,6 @@ class VkPublisher:
             screen_name=resolved_name or screen_name,
         )
 
-    async def _upload_community_photo(self, image_bytes: bytes) -> str:
-        # VK does not allow photos.getWallUploadServer with community tokens.
-        # A community token can, however, create a message photo without a
-        # recipient. VK accepts that photo object as a wall attachment.
-        await self._call(
-            "groups.setSettings",
-            group_id=self.community_group_id,
-            messages=1,
-        )
-        upload = await self._call("photos.getMessagesUploadServer")
-        upload_url = str(upload.get("upload_url") or "")
-        if not upload_url:
-            raise VkApiError("VK did not return a photo upload URL")
-        response = await self.client.post(
-            upload_url,
-            files={"photo": ("cover.jpg", image_bytes, "image/jpeg")},
-        )
-        response.raise_for_status()
-        uploaded = response.json()
-        if not isinstance(uploaded, dict) or not uploaded.get("photo"):
-            raise VkApiError("VK did not accept the uploaded photo")
-        saved = await self._call(
-            "photos.saveMessagesPhoto",
-            server=uploaded.get("server"),
-            photo=uploaded["photo"],
-            hash=uploaded.get("hash"),
-        )
-        if not isinstance(saved, list) or not saved:
-            raise VkApiError("VK did not save the uploaded photo")
-        photo = saved[0]
-        owner_id = int(photo.get("owner_id") or 0)
-        photo_id = int(photo.get("id") or 0)
-        if not owner_id or not photo_id:
-            raise VkApiError("VK returned an invalid photo object")
-        attachment = f"photo{owner_id}_{photo_id}"
-        if access_key := str(photo.get("access_key") or ""):
-            attachment += f"_{access_key}"
-        return attachment
-
     async def publish_article(
         self,
         *,
@@ -207,32 +201,32 @@ class VkPublisher:
         guid: str,
         fallback_title: str | None = None,
     ) -> int:
+        from app.vk_browser import VkBrowserRetryableError
+
         if int(group_id) != self.community_group_id:
             raise ValueError("VK group does not match the configured community token")
         if not article_url.startswith(("http://", "https://")):
             raise ValueError("Teletype article URL is invalid")
-        attachment: str | None = None
-        if self.cover_service:
-            try:
-                image_bytes = await self.cover_service.prepare(article_url)
-                attachment = await self._upload_community_photo(
-                    image_bytes,
-                )
-            except Exception:
-                logger.exception("Could not upload the Teletype cover to VK")
-        parameters: dict[str, Any] = {
-            "owner_id": -self.community_group_id,
-            "from_group": 1,
-            "message": message,
-            "guid": guid,
-        }
-        if attachment:
-            parameters["attachments"] = attachment
-        published = await self._call("wall.post", **parameters)
-        post_id = int(published.get("post_id") or 0)
-        if post_id <= 0:
-            raise VkApiError("VK did not return the published post ID")
-        return post_id
+        if not self.cover_service or not self.browser_publisher:
+            raise VkApiError("Публикация VK отложена: не настроен браузер с проверкой обложки")
+        try:
+            image_bytes = await self.cover_service.prepare(article_url)
+            return await self.browser_publisher.publish(
+                group_id=group_id, message=message, article_url=article_url,
+                guid=guid, image=image_bytes,
+            )
+        except Exception as error:
+            # The queue retries the complete operation; the browser's journal
+            # reconciles uncertain submissions without another Publish click.
+            message = f"Публикация VK не подтверждена: {error}"
+            if isinstance(error, (VkBrowserRetryableError, httpx.TransportError)):
+                raise VkRetryableError(message) from error
+            if isinstance(error, httpx.HTTPStatusError) and (
+                error.response.status_code in {408, 425, 429}
+                or error.response.status_code >= 500
+            ):
+                raise VkRetryableError(message, retry_after=http_retry_after(error)) from error
+            raise VkApiError(message) from error
 
     def post_url(self, post_id: int) -> str:
         return f"https://vk.ru/wall-{self.community_group_id}_{int(post_id)}"

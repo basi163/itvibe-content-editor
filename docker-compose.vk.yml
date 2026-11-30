@@ -1,0 +1,19 @@
+services:
+  vk-browser:
+    image: selenium/standalone-chromium:4.52.0-20261101@sha256:b211549a4c35f11826bc1a7559b9f23ff055198517f8cb7d49ef74df01c5e38d
+    container_name: itvibe-vk-browser
+    restart: unless-stopped
+    shm_size: 1gb
+    mem_limit: 2g
+    ports:
+      - "127.0.0.1:14444:4444"
+      - "127.0.0.1:17900:7900"
+    environment:
+      SE_NODE_MAX_SESSIONS: "1"
+      SE_NODE_SESSION_TIMEOUT: "86400"
+      SE_ENABLE_TRACING: "false"
+      SE_VNC_NO_PASSWORD: "true"
+      SE_SCREEN_WIDTH: "1440"
+      SE_SCREEN_HEIGHT: "1000"
+    volumes:
+      - ${VK_BROWSER_PROFILE_PATH:-./data/vk-browser-profile}:/home/seluser/vk-profile

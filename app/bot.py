@@ -457,13 +457,20 @@ class EditorBot:
         editor_chat_id = await self.repository.get_setting("editor_chat_id")
         if not editor_chat_id:
             return
+        retrying = bool(item.get("retry_scheduled"))
+        target = "канал VK Мессенджера" if item.get("target_kind") == "vk_channel" else "сообщество VK"
+        title = f"Кросспостинг в {target} " + ("задерживается" if retrying else "не выполнен")
+        continuation = (
+            "\n\nБот продолжит попытки автоматически. Пост будет отправлен только с обложкой."
+            if retrying else ""
+        )
         await self.bot.send_message(
             int(editor_chat_id),
-            "<b>Кросспостинг в VK не выполнен</b>\n\n"
+            f"<b>{title}</b>\n\n"
             f"Статья Teletype: "
             f"<a href=\"{html.escape(str(item.get('source_url') or ''), quote=True)}\">"
             "открыть</a>\n"
-            f"Ошибка: <code>{html.escape(error[:500])}</code>",
+            f"Ошибка: <code>{html.escape(error[:500])}</code>{continuation}",
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
                     [
@@ -1979,9 +1986,9 @@ class EditorBot:
         authorization = "настроена" if authorized else "не настроена"
         text = (
             "<b>🔁 Кросспостинг из Teletype</b>\n\n"
-            "Каждая статья, успешно опубликованная ботом в Teletype, "
-            "автоматически ставится в отдельную очередь VK.\n\n"
-            f"<b>VK:</b> {status}\n"
+            "После публикации в Teletype статья поступает в очередь каждого "
+            "включённого направления.\n\n"
+            f"<b>Стена сообщества VK:</b> {status}\n"
             f"Авторизация: <b>{authorization}</b>\n"
             f"Сообщество: {target_text}\n\n"
             f"В очереди: <b>{stats['pending'] + stats['processing']}</b>\n"
@@ -1994,18 +2001,18 @@ class EditorBot:
                 [
                     InlineKeyboardButton(
                         text=(
-                            "⚪️ Выключить VK"
+                            "⚪️ Выключить стену VK"
                             if enabled
-                            else "🟢 Включить VK"
+                            else "🟢 Включить стену VK"
                         ),
-                        callback_data="crosspostvktoggle:0",
+                        callback_data=f"crosspostwall:{int(not enabled)}",
                     )
                 ]
             )
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="⚙️ Подключить или сменить VK",
+                    text="⚙️ Настроить сообщество VK",
                     callback_data="crosspostvksetup:0",
                 )
             ]
@@ -2014,11 +2021,33 @@ class EditorBot:
             rows.append(
                 [
                     InlineKeyboardButton(
-                        text="🔄 Повторить ошибки VK",
+                        text="🔄 Повторить для стены VK",
                         callback_data="crosspostvkretry:0",
                     )
                 ]
             )
+        if service and service.channel_publisher:
+            channel = service.channel_publisher
+            channel_on = await service.channel_enabled()
+            channel_stats = await service.stats("vk_channel")
+            text += (
+                f'\n\n<b><a href="{channel.url}">Канал VK Мессенджера</a></b> · '
+                + ("🟢 включён" if channel_on else "⚪️ выключен")
+                + f"\nВ очереди: <b>{channel_stats['pending'] + channel_stats['processing']}</b>"
+                + f" · Успешно: <b>{channel_stats['published']}</b>"
+                + f" · Ошибки: <b>{channel_stats['failed']}</b>"
+            )
+            label = "⚪️ Выключить" if channel_on else "🟢 Включить"
+            rows.append([InlineKeyboardButton(
+                text=f"{label} канал VK Мессенджера",
+                callback_data=f"crosspostchannel:{int(not channel_on)}",
+            )])
+            if channel_stats["failed"]:
+                rows.append([InlineKeyboardButton(
+                    text="🔄 Повторить для канала VK", callback_data="crosspostchannelretry:0",
+                )])
+        else:
+            text += "\n\n<b>Канал VK Мессенджера:</b> не настроен"
         keyboard = await self._with_navigation(
             InlineKeyboardMarkup(inline_keyboard=rows),
             user_id,
@@ -4540,7 +4569,20 @@ class EditorBot:
                 )
             await callback.answer("Подключение отменено")
             return
-        if action == "crosspostvktoggle":
+        if action == "crosspostchannel":
+            if not self.crossposting or not self.crossposting.channel_publisher:
+                await callback.answer("Канал VK Мессенджера не настроен", show_alert=True)
+                return
+            enabled = parts[1:] == ["1"]
+            await self.crossposting.set_channel_enabled(enabled)
+            await callback.answer("Канал включён" if enabled else "Канал выключен")
+            if callback.message:
+                await self._show_crossposting_menu(
+                    callback.message.chat.id, user_id=callback.from_user.id,
+                    message_id=callback.message.message_id,
+                )
+            return
+        if action in {"crosspostwall", "crosspostvktoggle"}:
             if not self.crossposting or not self.crossposting.vk_publisher:
                 await callback.answer(
                     "Сначала настрой ключ VK на сервере",
@@ -4553,7 +4595,8 @@ class EditorBot:
                     show_alert=True,
                 )
                 return
-            enabled = not await self.crossposting.vk_enabled()
+            enabled = (not await self.crossposting.vk_enabled() if action == "crosspostvktoggle"
+                       else parts[1:] == ["1"])
             await self.crossposting.set_vk_enabled(enabled)
             await callback.answer("VK включён" if enabled else "VK выключен")
             if callback.message:
@@ -4563,9 +4606,9 @@ class EditorBot:
                     message_id=callback.message.message_id,
                 )
             return
-        if action == "crosspostvkretry":
+        if action in {"crosspostvkretry", "crosspostchannelretry"}:
             count = (
-                await self.crossposting.retry_failed()
+                await self.crossposting.retry_failed("vk_channel" if action == "crosspostchannelretry" else "vk")
                 if self.crossposting
                 else 0
             )

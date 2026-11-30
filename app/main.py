@@ -5,6 +5,8 @@ import logging
 import signal
 from datetime import UTC, datetime, timedelta, timezone
 
+import httpx
+
 from app.bot import EditorBot
 from app.config import Settings
 from app.crossposting import CrosspostingService
@@ -15,7 +17,10 @@ from app.pipeline import ContentPipeline
 from app.rss_sources import RssSourceManager
 from app.telegram_sources import TelegramSourceManager
 from app.teletype import TeletypePublisher
+from app.teletype_blog import TeletypeBlogReader
 from app.vk import VkPublisher
+from app.vk_browser import VkBrowserPublisher
+from app.vk_channel import VkChannelPublisher
 from app.vk_media import TeletypeCoverService
 
 logger = logging.getLogger(__name__)
@@ -210,23 +215,26 @@ async def main() -> None:
         if settings.teletype_access_token
         else None
     )
+    browser = (
+        VkBrowserPublisher(settings.vk_browser_endpoint, settings.database_path.parent / "vk-browser")
+        if settings.vk_browser_endpoint else None
+    )
     vk_cover_service = (
-        TeletypeCoverService(timeout=settings.http_timeout_seconds)
-        if settings.vk_community_access_token and settings.vk_community_group_id
-        else None
+        TeletypeCoverService(timeout=settings.http_timeout_seconds) if browser else None
     )
     vk_publisher = (
         VkPublisher(
-            settings.vk_community_access_token,
-            settings.vk_community_group_id,
-            api_version=settings.vk_api_version,
-            timeout=settings.http_timeout_seconds,
-            cover_service=vk_cover_service,
+            settings.vk_community_access_token, settings.vk_community_group_id,
+            api_version=settings.vk_api_version, timeout=settings.http_timeout_seconds,
+            cover_service=vk_cover_service, browser_publisher=browser,
         )
-        if settings.vk_community_access_token and settings.vk_community_group_id
-        else None
+        if settings.vk_community_access_token and settings.vk_community_group_id else None
     )
-    crossposting = CrosspostingService(repository, vk_publisher)
+    channel_publisher = (
+        VkChannelPublisher(settings.vk_messenger_channel_id, browser, vk_cover_service)
+        if settings.vk_messenger_channel_id and browser else None
+    )
+    crossposting = CrosspostingService(repository, vk_publisher, channel_publisher)
     await rss_sources.ensure_builtin()
     editor_bot = EditorBot(
         settings,
@@ -257,6 +265,16 @@ async def main() -> None:
         draft_cleanup_worker(settings, repository, stop_event)
     )
     crossposting_task = asyncio.create_task(crossposting.worker(stop_event))
+    blog_client = None
+    blog_task = None
+    if settings.teletype_crosspost_blog:
+        blog_client = httpx.AsyncClient(
+            timeout=settings.http_timeout_seconds,
+            headers={"Accept": "application/json",
+                     "X-Client-Version": f"Teletype.Web/{settings.teletype_client_version}"},
+        )
+        blog = TeletypeBlogReader(settings.teletype_crosspost_blog, crossposting, blog_client)
+        blog_task = asyncio.create_task(blog.worker(stop_event))
     try:
         await editor_bot.start_polling()
     finally:
@@ -275,6 +293,11 @@ async def main() -> None:
             crossposting_task,
             return_exceptions=True,
         )
+        if blog_task:
+            blog_task.cancel()
+            await asyncio.gather(blog_task, return_exceptions=True)
+        if blog_client:
+            await blog_client.aclose()
         await extractor.close()
         await llm.close()
         if teletype_publisher:

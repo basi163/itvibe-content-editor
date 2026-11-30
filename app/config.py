@@ -86,6 +86,9 @@ class Settings:
     vk_community_access_token: str
     vk_community_group_id: int | None
     vk_api_version: str
+    vk_browser_endpoint: str = ""
+    vk_messenger_channel_id: int | None = None
+    teletype_crosspost_blog: str = ""
 
     @classmethod
     def load(cls) -> Settings:
@@ -143,6 +146,7 @@ class Settings:
             ),
             editor_chat_id=_optional_int("EDITOR_CHAT_ID"),
             target_chat_id=_optional_int("TARGET_CHAT_ID"),
+            teletype_crosspost_blog=os.getenv("TELETYPE_CROSSPOST_BLOG", "").strip(),
             teletype_access_token=os.getenv("TELETYPE_ACCESS_TOKEN", "").strip(),
             teletype_client_version=os.getenv(
                 "TELETYPE_CLIENT_VERSION", "4.41.26"
@@ -152,6 +156,8 @@ class Settings:
             ).strip(),
             vk_community_group_id=_optional_int("VK_COMMUNITY_GROUP_ID"),
             vk_api_version=os.getenv("VK_API_VERSION", "5.199").strip(),
+            vk_messenger_channel_id=_optional_int("VK_MESSENGER_CHANNEL_ID"),
+            vk_browser_endpoint=os.getenv("VK_BROWSER_ENDPOINT", "").strip(),
         )
         settings.validate()
         settings.database_path.parent.mkdir(parents=True, exist_ok=True)
@@ -191,6 +197,8 @@ class Settings:
             )
         if self.vk_community_group_id is not None and self.vk_community_group_id <= 0:
             raise RuntimeError("VK_COMMUNITY_GROUP_ID must be positive")
+        if self.vk_messenger_channel_id is not None and self.vk_messenger_channel_id >= 0:
+            raise RuntimeError("VK_MESSENGER_CHANNEL_ID must be the negative ID from the channel URL")
         if self.rss_poll_interval_seconds < 30:
             raise RuntimeError("RSS_POLL_INTERVAL_SECONDS must be at least 30")
         if self.rss_offpeak_poll_interval_seconds < self.rss_poll_interval_seconds:

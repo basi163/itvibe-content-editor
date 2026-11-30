@@ -9,6 +9,8 @@ from typing import Any
 
 import aiosqlite
 
+from app.models import GeneratedPost
+
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
@@ -156,6 +158,11 @@ class Repository:
                     UNIQUE(source_kind, source_external_id, target_key)
                 );
 
+                CREATE TABLE IF NOT EXISTS teletype_crosspost_events (
+                    article_id INTEGER PRIMARY KEY,
+                    first_job_id INTEGER REFERENCES crossposts(id) ON DELETE SET NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS crossposts_due_idx
                 ON crossposts(status, available_at);
                 """
@@ -275,40 +282,88 @@ class Repository:
         target_kind: str,
         target_key: str,
     ) -> int:
+        return await self.enqueue_crossposts(
+            draft_id=draft_id, source_kind=source_kind, source_external_id=source_external_id,
+            source_url=source_url, targets=[(target_kind, target_key)],
+        )
+
+    async def enqueue_crossposts(
+        self, *, draft_id: int, source_kind: str, source_external_id: str,
+        source_url: str, targets: list[tuple[str, str]],
+    ) -> int:
+        """Queue all selected destinations atomically and return the first job ID."""
         now = _now()
         async with self.connect() as db:
-            await db.execute(
-                """
-                INSERT OR IGNORE INTO crossposts(
-                    draft_id, source_kind, source_external_id, source_url,
-                    target_kind, target_key, status, attempts, available_at,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)
-                """,
-                (
-                    draft_id,
-                    source_kind,
-                    source_external_id,
-                    source_url,
-                    target_kind,
-                    target_key,
-                    now,
-                    now,
-                    now,
-                ),
-            )
-            row = await self._fetchone(
-                db,
-                """
-                SELECT id FROM crossposts
-                WHERE source_kind = ? AND source_external_id = ? AND target_key = ?
-                """,
-                (source_kind, source_external_id, target_key),
+            job = await self._insert_crossposts(
+                db, draft_id, source_kind, source_external_id, source_url, targets, now,
             )
             await db.commit()
-            if not row:
-                raise RuntimeError("Could not create crosspost queue item")
-            return int(row["id"])
+            return job
+
+    async def has_teletype_event(self, article_id: int) -> bool:
+        async with self.connect() as db:
+            return await self._fetchone(
+                db, "SELECT 1 FROM teletype_crosspost_events WHERE article_id=?", (article_id,),
+            ) is not None
+
+    async def record_teletype_event(
+        self, *, article_id: int, source_url: str, draft_id: int | None,
+        post: GeneratedPost | None, targets: list[tuple[str, str]],
+    ) -> int | None:
+        """The editor and the public blog can observe the same publication concurrently."""
+        now = _now()
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            receipt = await self._fetchone(db,
+                "SELECT first_job_id FROM teletype_crosspost_events WHERE article_id=?",
+                (article_id,))
+            if receipt is not None:
+                return receipt["first_job_id"]
+            # Recognize deliveries created before the public blog reader was added.
+            previous = await self._fetchone(db,
+                "SELECT id FROM crossposts WHERE source_kind='teletype' AND source_external_id=? "
+                "ORDER BY id LIMIT 1", (str(article_id),))
+            job = previous["id"] if previous else None
+            if targets and job is None:
+                if draft_id is None:
+                    if post is None:
+                        raise ValueError("Missing published Teletype article")
+                    cursor = await db.execute("""
+                        INSERT INTO drafts (origin_type, origin_ref, title, body, hashtags_json,
+                            sources_json, media_json, material_json, triage_json, status,
+                            created_at, updated_at)
+                        VALUES ('teletype_blog', ?, ?, ?, ?, '[]', '[]', '{}', '{}',
+                                'published', ?, ?)
+                    """, (source_url, post.title, post.body, json.dumps(post.hashtags), now, now))
+                    draft_id = int(cursor.lastrowid)
+                job = await self._insert_crossposts(
+                    db, draft_id, "teletype", str(article_id), source_url, targets, now,
+                )
+            # A publication observed with both switches off must stay skipped.
+            await db.execute("INSERT INTO teletype_crosspost_events VALUES (?, ?)", (article_id, job))
+            await db.commit()
+            return job
+
+    async def _insert_crossposts(
+        self, db: aiosqlite.Connection, draft_id: int, source_kind: str,
+        source_external_id: str, source_url: str, targets: list[tuple[str, str]], now: str,
+    ) -> int:
+        await db.executemany(
+            """
+            INSERT INTO crossposts(
+                draft_id, source_kind, source_external_id, source_url,
+                target_kind, target_key, available_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_kind, source_external_id, target_key) DO NOTHING
+            """,
+            [(draft_id, source_kind, source_external_id, source_url, kind, key, now, now, now)
+             for kind, key in targets],
+        )
+        row = await self._fetchone(db, """
+            SELECT id FROM crossposts
+            WHERE source_kind = ? AND source_external_id = ? AND target_key = ?
+            """, (source_kind, source_external_id, targets[0][1]))
+        return int(row["id"])
 
     async def claim_due_crossposts(
         self,
@@ -323,6 +378,7 @@ class Repository:
             parameters = (*parameters, target_kind)
         parameters = (*parameters, max(1, int(limit)))
         async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
             cursor = await db.execute(
                 f"""
                 SELECT * FROM crossposts
