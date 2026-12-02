@@ -77,7 +77,7 @@ class ChannelBrowser(Browser):
         """, selector)
         if not rendered or not post_text_matches(rendered, text):
             return False
-        cleared = self.execute(READ_POST_TEXT + r"""
+        clear_copy = READ_POST_TEXT + r"""
             const [url, selector, composer, text, published, photo] = arguments;
             if (location.origin + location.pathname !== url) return false;
             const c = document.querySelector(composer), row = document.querySelector(selector);
@@ -85,9 +85,10 @@ class ChannelBrowser(Browser):
             if (!editor || editor.innerText !== text || !row ||
                 c.closest('[data-testid=vkme_channel_posts_history]').querySelector('.ComposerOverMessage') ||
                 readPostText(row.querySelector('.PostText')) !== published) return false;
-            const items = c.querySelectorAll('.ComposerAttaches__item');
+            const items = [...c.querySelectorAll('.ComposerAttaches__item')];
+            const photos = items.filter(item => item.querySelector('.ComposerAttachPhoto'));
             const pictures = row.querySelectorAll('a.AttachPhotos__link');
-            if (items.length !== 1 || pictures.length !== 1) return false;
+            if (photos.length !== 1 || pictures.length !== 1 || items.length > 2) return false;
             const ref = new URL(pictures[0].href).searchParams.get('z')?.split('/')[0];
             if ('https://vk.ru/' + ref !== photo) return false;
             const asset = img => {
@@ -97,10 +98,33 @@ class ChannelBrowser(Browser):
                     !/^\/s\/v\d+\/.+\.(jpg|jpeg|png|webp)$/i.test(u.pathname)) return null;
                 return u.pathname;
             };
-            const uploaded = asset(items[0].querySelector('.ComposerAttachPhoto img.ComposerAttachPreview__img'));
+            const uploaded = asset(photos[0].querySelector('.ComposerAttachPhoto img.ComposerAttachPreview__img'));
             const saved = asset(pictures[0].querySelector('img[data-testid=vkme_photo_attachment]'));
-            const remove = items[0].querySelector('[data-testid=vkme_composer_attach_remove]');
+            const removeSelector = '[data-testid=vkme_composer_attach_remove]';
+            const remove = photos[0].querySelector(removeSelector);
             if (!uploaded || uploaded !== saved || !remove) return false;
+            const card = items.find(item => item !== photos[0]);
+            if (card) {
+                if (card.querySelector('.ComposerAttachCard__main')?.innerText.trim() !== 'Ссылка')
+                    return false;
+                const button = card.querySelector(removeSelector);
+                if (!button || button.disabled) return false;
+                // VK exposes the site's title, even when its generated preview has no anchor.
+                const label = card.innerText.trim().split(/\s*\n\s*/).at(-1).trim();
+                const links = [...row.querySelectorAll('.PostText a[href]')].map(a => {
+                    const u = new URL(a.href);
+                    return u.pathname === '/away.php' ? u.searchParams.get('to') : u.href;
+                });
+                const href = card.querySelector('a[href]')?.href;
+                if (href) {
+                    const u = new URL(href);
+                    const dest = u.pathname === '/away.php' ? u.searchParams.get('to') : u.href;
+                    if (!dest || !links.includes(dest)) return false;
+                } else if (label !== 'IT VIBE' || !links.some(link =>
+                    link && /^https?:\/\/itvibe\.ru\/?$/i.test(link))) return false;
+                button.click();
+                return 'preview';
+            }
             remove.click();
             if (!editor.isConnected || editor.innerText !== text) return false;
             editor.focus();
@@ -108,13 +132,21 @@ class ChannelBrowser(Browser):
             const selection = window.getSelection();
             selection.removeAllRanges(); selection.addRange(range);
             return document.execCommand('delete');
-        """, url, selector, COMPOSER, text, rendered, photo_url)
-        if cleared:
+        """
+        args = (url, selector, COMPOSER, text, rendered, photo_url)
+        cleared = self.execute(clear_copy, *args)
+        if cleared == "preview":
+            self.wait(lambda: self.composer_state(url)["links"] == 0,
+                      "дождаться удаления карточки отправленного поста")
+            # React can replace the nodes after removing the preview. Recheck the
+            # receipt, article and photo in the new DOM before clearing the editor.
+            cleared = self.execute(clear_copy, *args)
+        if cleared is True:
             def empty():
                 state = self.composer_state(url)
                 return not normalized(state["text"]) and not state["count"]
             self.wait(empty, "дождаться освобождения редактора канала")
-        return bool(cleared)
+        return cleared is True
 
     def prepare_channel(self, url: str, message: str, image: bytes, *, resume: bool) -> dict:
         state = self.composer_state(url)

@@ -47,6 +47,21 @@ def test_channel_never_appends_to_an_unrelated_draft():
     browser.click.assert_not_called()
 
 
+@pytest.mark.parametrize("photo_still_matches", [True, False])
+def test_restored_link_preview_rechecks_published_copy_after_removal(photo_still_matches):
+    browser = Mock(spec=ChannelBrowser)
+    browser.execute.side_effect = ["Статья", "preview", photo_still_matches]
+    states = [{"links": 0, "text": "Статья", "count": 1}, {"text": "", "count": 0}]
+    browser.composer_state.side_effect = states
+    browser.wait.side_effect = lambda predicate, label: predicate()
+    result = ChannelBrowser.clear_published_copy(
+        browser, "https://vk.ru/im/channels/-42", "Статья", 16, "https://vk.ru/photo-42_10",
+    )
+    assert result is photo_still_matches
+    assert browser.execute.call_args_list[1] == browser.execute.call_args_list[2]
+    assert browser.composer_state.call_count == (2 if photo_still_matches else 1)
+
+
 @pytest.mark.parametrize(('confirmed', 'same_photo', 'can_send'), [
     (False, True, False), (True, False, False), (True, True, True),
 ])
