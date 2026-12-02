@@ -57,6 +57,10 @@ class VkBrowserRetryableError(VkBrowserError):
     """A page/transport failure; retry through the durable submission gate."""
 
 
+class VkTabCrashedError(VkBrowserRetryableError):
+    """The renderer stopped responding and the browser session must be replaced."""
+
+
 def normalized(value: str) -> str:
     return " ".join(value.split())
 
@@ -173,6 +177,8 @@ class Browser:
         if response.is_error or (isinstance(value, dict) and "error" in value):
             # Driver error messages may contain private page data; never log them.
             code = value.get("error", "unknown") if isinstance(value, dict) else "unknown"
+            if code == "tab crashed":
+                raise VkTabCrashedError("Браузер VK: tab crashed")
             error_type = (VkBrowserRetryableError if code in {
                 "timeout", "script timeout", "stale element reference", "invalid session id",
                 "element click intercepted", "element not interactable",
@@ -186,6 +192,13 @@ class Browser:
             try:
                 self.command("GET", f"/session/{self.sid}/title")
                 return
+            except VkTabCrashedError:
+                # Chrome keeps the failed session registered in Selenium's only slot.
+                try:
+                    self.command("DELETE", f"/session/{self.sid}")
+                except VkBrowserError as error:
+                    if "invalid session id" not in str(error):
+                        raise
             except VkBrowserError as error:
                 if "invalid session id" not in str(error):
                     raise

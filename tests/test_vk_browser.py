@@ -1,10 +1,31 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from typing import ClassVar
 
+import httpx
 import pytest
 
 from app import vk_browser
 from app.vk_browser import Browser, PublicationJournal, VkBrowserError, VkBrowserPublisher
+
+
+def test_crashed_tab_releases_selenium_slot_and_reconnects(tmp_path):
+    browser = Browser('http://browser', tmp_path)
+    browser.http.close()
+    browser.state_file.write_text('{"id":"old"}')
+    requests = []
+    def driver(request):
+        requests.append((request.method, request.url.path))
+        if request.method == 'GET':
+            return httpx.Response(500, json={'value': {'error': 'tab crashed'}})
+        if request.method == 'DELETE':
+            return httpx.Response(200, json={'value': None})
+        return httpx.Response(200, json={'value': {'sessionId': 'fresh'}})
+    with httpx.Client(base_url='http://browser', transport=httpx.MockTransport(driver)) as client:
+        browser.http = client
+        browser.connect()
+    assert requests == [('GET', '/session/old/title'), ('DELETE', '/session/old'), ('POST', '/session')]
+    assert json.loads(browser.state_file.read_text()) == {'id': 'fresh'}
 
 
 @pytest.mark.parametrize('actual,expected,matches', [
