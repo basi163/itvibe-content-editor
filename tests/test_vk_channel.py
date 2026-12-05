@@ -47,6 +47,36 @@ def test_channel_never_appends_to_an_unrelated_draft():
     browser.click.assert_not_called()
 
 
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("known_footer", [False, True])
+def test_link_only_draft_at_start_or_retry(tmp_path, monkeypatch, resume, known_footer):
+    driver = VkBrowserPublisher('http://browser', tmp_path)
+    publisher = VkChannelPublisher(-42, driver, Mock())
+    driver.journal.reserve('next', 'hash')
+    if resume:
+        driver.journal.preparing('next')
+    session = Mock()
+    session.composer_state.side_effect = [
+        {'text': '', 'count': 1, 'links': 1}, {'text': '', 'count': 0, 'links': 0},
+    ]
+    session.clear_footer_preview.return_value = known_footer
+    session.latest_post_id.return_value = 41
+    session.wait.side_effect = lambda fn, *args, **kwargs: fn()
+    session.record.return_value = {'id': '42', 'pics': ['photo-42_12']}
+    monkeypatch.setattr(vk_channel, 'ChannelBrowser', Mock(return_value=session))
+    args = ('Следующая статья', 'https://teletype.in/@itvibe/b', 'next', 'hash', b'jpeg')
+    if known_footer:
+        assert publisher._publish(*args) == 42
+        session.prepare_channel.assert_called_once_with(publisher.url, args[0], b'jpeg', resume=resume)
+        session.click.assert_called_once()
+    else:
+        with pytest.raises(VkBrowserError, match='незавершённый черновик'):
+            publisher._publish(*args)
+        session.prepare_channel.assert_not_called()
+        session.click.assert_not_called()
+    session.clear_footer_preview.assert_called_once_with(publisher.url)
+
+
 @pytest.mark.parametrize("photo_still_matches", [True, False])
 def test_restored_link_preview_rechecks_published_copy_after_removal(photo_still_matches):
     browser = Mock(spec=ChannelBrowser)

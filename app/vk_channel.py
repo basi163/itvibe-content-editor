@@ -32,6 +32,28 @@ from app.vk_media import TeletypeCoverService, VkMediaError
 CHANNEL = '[data-testid="vkme_channel_posts_history"]'
 COMPOSER = CHANNEL + ' .ChannelComposer'
 
+# Some VK web versions expose the preview destination only as the link prop
+# of the rendered card. Never infer an orphan attachment's URL from its title.
+READ_PREVIEW_URL = """
+    const previewURL = card => {
+        const label = card.querySelector('.ComposerAttachCard__main');
+        if (label?.innerText.trim() !== 'Ссылка') return null;
+        const anchor = card.querySelector('a[href]');
+        if (anchor) {
+            const u = new URL(anchor.href);
+            return u.pathname === '/away.php' ? u.searchParams.get('to') : u.href;
+        }
+        const key = Object.keys(label).find(k => k.startsWith('__reactFiber$'));
+        let node = label[key];
+        for (let depth = 0; node && depth < 10; depth++, node = node.return) {
+            if (node.stateNode === card) break;
+            const link = node.memoizedProps?.link;
+            if (typeof link?.url === 'string') return link.url;
+        }
+        return null;
+    };
+"""
+
 
 def channel_fingerprint(url: str, message: str) -> str:
     return hashlib.sha256(f"{url}\n{message}".encode()).hexdigest()
@@ -68,6 +90,30 @@ class ChannelBrowser(Browser):
             raise VkBrowserRetryableError("Исчез редактор выбранного канала VK")
         return state
 
+    def clear_footer_preview(self, url: str) -> bool:
+        removed = self.execute(READ_PREVIEW_URL + """
+            const [url, selector, invite, host] = arguments;
+            if (location.origin + location.pathname !== url) return false;
+            const c = document.querySelector(selector);
+            const editor = c?.querySelector('[contenteditable=true].ChannelComposer__input');
+            if (!editor || editor.innerText.trim() ||
+                c.closest('[data-testid=vkme_channel_posts_history]').querySelector('.ComposerOverMessage'))
+                return false;
+            const items = c.querySelectorAll('.ComposerAttaches__item');
+            if (items.length !== 1 || items[0].querySelector('.ComposerAttachPhoto')) return false;
+            const dest = previewURL(items[0]);
+            const allowed = [invite, 'https://' + host, 'http://' + host];
+            if (!dest || !allowed.some(link => dest === link || dest === link + '/')) return false;
+            const remove = items[0].querySelector('[data-testid=vkme_composer_attach_remove]');
+            if (!remove || remove.disabled) return false;
+            remove.click();
+            return true;
+        """, url, COMPOSER, VK_CHANNEL_INVITE, VK_SERVICE_HOST)
+        if removed:
+            self.wait(lambda: self.composer_state(url)["count"] == 0,
+                      "дождаться удаления карточки подписи")
+        return bool(removed)
+
     def clear_published_copy(self, url: str, text: str, post_id: int, photo_url: str) -> bool:
         # VK can restore the last sent text and upload when the history is reopened.
         # The draft photo uses the uploader's ID, but both copies show the same CDN asset.
@@ -77,7 +123,7 @@ class ChannelBrowser(Browser):
         """, selector)
         if not rendered or not post_text_matches(rendered, text):
             return False
-        clear_copy = READ_POST_TEXT + r"""
+        clear_copy = READ_POST_TEXT + READ_PREVIEW_URL + r"""
             const [url, selector, composer, text, published, photo] = arguments;
             if (location.origin + location.pathname !== url) return false;
             const c = document.querySelector(composer), row = document.querySelector(selector);
@@ -115,11 +161,9 @@ class ChannelBrowser(Browser):
                     const u = new URL(a.href);
                     return u.pathname === '/away.php' ? u.searchParams.get('to') : u.href;
                 });
-                const href = card.querySelector('a[href]')?.href;
-                if (href) {
-                    const u = new URL(href);
-                    const dest = u.pathname === '/away.php' ? u.searchParams.get('to') : u.href;
-                    if (!dest || !links.includes(dest)) return false;
+                const dest = previewURL(card);
+                if (dest) {
+                    if (!links.includes(dest)) return false;
                 } else if (label !== 'IT VIBE' || !links.some(link =>
                     link && /^https?:\/\/itvibe\.ru\/?$/i.test(link))) return false;
                 button.click();
@@ -282,8 +326,13 @@ class VkChannelPublisher:
                     if not image:
                         raise VkBrowserError("Для публикации в канал нужна обложка Teletype")
                     resume = row["state"] == "preparing"
-                    if not resume:
+                    current = browser.composer_state(self.url)
+                    if (not normalized(current["text"]) and current["count"] == 1
+                            and current["links"] == 1):
+                        if not browser.clear_footer_preview(self.url):
+                            raise VkBrowserRetryableError("В редакторе канала есть незавершённый черновик")
                         current = browser.composer_state(self.url)
+                    if not resume:
                         if normalized(current["text"]) or current["count"]:
                             sent = journal.confirmed_by_fingerprint(
                                 channel_fingerprint(self.url, current["text"])
